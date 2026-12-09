@@ -2102,6 +2102,7 @@ mod tests {
         MediaType::NewsletterMusicArtwork,
         MediaType::Ptt,
         MediaType::Gif,
+        MediaType::ChatWallpaper,
     ];
 
     fn encrypted_media_fixture(
@@ -2699,7 +2700,8 @@ mod tests {
                 | MediaType::MusicArtwork
                 | MediaType::NewsletterMusicArtwork
                 | MediaType::Ptt
-                | MediaType::Gif => {}
+                | MediaType::Gif
+                | MediaType::ChatWallpaper => {}
             }
 
             let d = MockDownloadable {

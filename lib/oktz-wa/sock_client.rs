@@ -15,7 +15,7 @@ use oktz_plugin_api::{AdaWhatsapp, AksiPeserta, Sock, SockError, TemaGrup};
 use serde_json::{Value, json};
 use whatsapp_rust::NodeBuilder;
 use whatsapp_rust::RevokeType;
-use whatsapp_rust::download::MediaType;
+use whatsapp_rust::wacore::download::MediaType;
 use whatsapp_rust::prelude::*;
 use whatsapp_rust::upload::UploadOptions;
 use whatsapp_rust::wacore_binary::JidExt;
@@ -490,6 +490,7 @@ impl Sock for SockKlien {
             return Err(SockError::baru("setTemaGrup hanya untuk grup (@g.us)"));
         }
         let tema = tema.clone();
+        let client = self.client.clone();
         self.jalan(
             async move {
                 let now_ms = std::time::SystemTime::now()
@@ -503,8 +504,7 @@ impl Sock for SockKlien {
                         encode_chat_theme_solid(now_ms, argb, doodle)
                     }
                     TemaGrup::Wallpaper(img_bytes) => {
-                        let up = self
-                            .client
+                        let up = client
                             .upload(img_bytes, MediaType::ChatWallpaper, UploadOptions::default())
                             .await
                             .map_err(|e| format!("upload wallpaper: {e}"))?;
@@ -522,14 +522,13 @@ impl Sock for SockKlien {
                 let raw_msg = encode_protocol_chat_theme(&chat_theme_bytes);
                 let padded = pad_random_max16(&raw_msg);
 
-                let (_skdm, ciphertext) = self
-                    .client
+                let (_skdm, ciphertext) = client
                     .signal()
                     .encrypt_group_message(&j, &padded)
                     .await
                     .map_err(|e| format!("encrypt group: {e}"))?;
 
-                let msg_id = self.client.generate_message_id();
+                let msg_id = client.generate_message_id().to_string();
                 let enc = NodeBuilder::new("enc")
                     .attr("v", "2")
                     .attr("type", "skmsg")
@@ -537,13 +536,13 @@ impl Sock for SockKlien {
                     .bytes(ciphertext)
                     .build();
                 let node = NodeBuilder::new("message")
-                    .attr("id", msg_id.as_str())
+                    .attr("id", msg_id)
                     .attr("to", j.to_string())
                     .attr("type", "media")
                     .children([enc])
                     .build();
 
-                self.client
+                client
                     .send_node(node)
                     .await
                     .map_err(|e| format!("send_node: {e}"))?;

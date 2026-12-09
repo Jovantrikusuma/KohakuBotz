@@ -1,0 +1,18 @@
+pub mod addlist;
+pub mod addproduk;
+pub mod addstok;
+pub mod beli;
+pub mod editlist;
+pub mod editstok;
+pub mod hapuslist;
+pub mod hapusproduk;
+pub mod hapusstok;
+pub mod list;
+pub mod listproduk;
+pub mod liststok;
+
+// Ditambahkan.
+
+// Ditambahkan.
+pub mod done;
+pub mod editproduk;

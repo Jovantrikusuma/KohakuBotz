@@ -1,0 +1,1 @@
+//! Game Werewolf social deduction.

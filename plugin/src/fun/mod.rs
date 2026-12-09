@@ -1,0 +1,56 @@
+pub mod akankah;
+pub mod apakah;
+pub mod bagaimana;
+pub mod berapa;
+pub mod bisakah;
+pub mod bucin;
+pub mod cekpacar;
+pub mod coba;
+pub mod dare;
+pub mod dimana;
+pub mod fuckmylife;
+pub mod gay;
+pub mod haruskah;
+pub mod husbualbum;
+pub mod jodoh;
+pub mod kapan;
+pub mod mengapa;
+pub mod mimpi;
+pub mod puisi;
+pub mod putus;
+pub mod rate;
+pub mod renungan;
+pub mod senja;
+pub mod siapa;
+pub mod soulmatch;
+pub mod tod;
+pub mod top;
+pub mod truth;
+pub mod waifualbum;
+
+// Ditambahkan.
+
+// Ditambahkan.
+pub mod husbupool;
+pub mod terima;
+
+// Ditambahkan.
+pub mod cekkhodam;
+pub mod waifupool;
+
+// Ditambahkan.
+pub mod gachawaifu;
+
+// Data pool gacha (dihasilkan dari data/waifu + data/husbu versi versi awal).
+pub mod pool_data;
+
+// Plugin gacha husbu (sub-command husbuku/tinggalinhusbu/husbuaction).
+pub mod gachahusbu;
+
+// Port batch perilaku: confess.
+pub mod confess;
+
+// Port batch: sulap (kick dramatis), tembak/tolak (pasangan).
+pub mod sulap;
+pub mod tembak;
+pub mod tolak;

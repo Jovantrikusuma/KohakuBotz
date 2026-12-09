@@ -1,0 +1,21 @@
+pub mod bataldaftar;
+pub mod birthday;
+pub mod birthdaylist;
+pub mod buyenergi;
+pub mod buyfitur;
+pub mod daily;
+pub mod energi;
+pub mod exp;
+pub mod koin;
+pub mod level;
+pub mod levelup;
+pub mod listdaftar;
+pub mod notiflimit;
+pub mod profile;
+pub mod setbirthday;
+
+// Ditambahkan.
+
+// Ditambahkan.
+pub mod daftar;
+pub mod unreg;

@@ -1,0 +1,21 @@
+/target
+/storage
+/database
+*.db
+/qr
+/bin/*
+!/bin/.gitkeep
+.env
+
+# Referensi lokal, bukan bagian dari repo Rust.
+/oktz-md
+
+# Scratch agent.
+/.opencode
+node_modules/
+# Worktree agent.
+/.worktrees
+/.superpowers
+/.env.swo
+/.env.swp
+/Rubby-MD

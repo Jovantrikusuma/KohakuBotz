@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+expected='OktzO|oktznih@outlook.com|OktzO|oktznih@outlook.com'
+identity() {
+  git var "$1" | sed -E 's/^(.*) <(.*)> [0-9]+ [+-][0-9]+$/\1|\2/'
+}
+actual="$(identity GIT_AUTHOR_IDENT)|$(identity GIT_COMMITTER_IDENT)"
+if [ "$actual" != "$expected" ]; then
+  echo "Identitas commit harus $expected, dapat $actual" >&2
+  exit 1
+fi

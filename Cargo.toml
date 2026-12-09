@@ -1,0 +1,90 @@
+[package]
+name = "oktz"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "oktz"
+path = "src/main.rs"
+
+[workspace]
+resolver = "3"
+members = ["lib/*", "plugin", "vendor/whatsapp-rust"]
+# Tanpa ini `cargo test` di root package hanya menguji binary, bukan crate
+# oktz-* dan plugin — test ribuan plugin jadi tidak jalan diam-diam.
+default-members = [".", "lib/*", "plugin"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+license = "ISC"
+
+[workspace.dependencies]
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = { version = "1.0.151", features = ["preserve_order"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "registry"] }
+owo-colors = "4"
+anyhow = "1"
+thiserror = "2"
+
+[dependencies]
+oktz-core = { path = "lib/oktz-core" }
+oktz-store = { path = "lib/oktz-store" }
+oktz-wa = { path = "lib/oktz-wa" }
+oktz-plugin-api = { path = "lib/oktz-plugin-api" }
+oktz-router = { path = "lib/oktz-router" }
+# Crate plugin harus ikut ter-link ke binary; tanpa ini `linkme` mendaftarkan
+# nol plugin dan `all_plugins()` melaporkan angka yang menipu.
+oktz-plugins = { path = "plugin" }
+serde_json.workspace = true
+tracing.workspace = true
+tokio = { version = "1.53", features = ["rt-multi-thread", "macros", "time", "signal"] }
+# Alokator jemalloc: halaman bebas dikembalikan ke OS via decay, bukan
+# ditahan glibc selamanya — akar RSS bot naik merangkak. override_... =
+# malloc/free jemalloc menggantikan milik libc, jadi alokasi C (sqlite,
+# diesel) ikut dikelola & decay-nya satu atap. Decay diset lewat malloc_conf
+# (simbol `malloc_conf` di main.rs), bukan mallctl runtime — decay runtime
+# hanya berlaku untuk arena baru.
+tikv-jemallocator = { version = "0.7", features = ["override_allocator_on_supported_platforms"] }
+tikv-jemalloc-ctl = { version = "0.7", features = ["stats"] }
+
+# panic=unwind (bukan abort) supaya catch_unwind per plugin handler bisa
+# menahan error plugin tanpa mematikan bot — syarat tests/handler-error-visibility.
+[profile.release]
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+strip = true
+panic = "unwind"
+
+# Vendor wacore 0.8.0 dengan dua divergensi: `PairCodeUtils::validate_code`
+# menerima A-Z0-9 penuh (bukan hanya alfabet Crockford) supaya kode pairing
+# custom `OKTZZLAH` dari bot JS diterima; `MediaType::LinkThumbnail.upload_path()`
+# = "/mms/image" (paritas Baileys `MEDIA_PATH_MAP`). Detail di
+# vendor/wacore/src/pair_code.rs dan vendor/wacore/src/download.rs.
+[patch.crates-io]
+wacore = { path = "vendor/wacore" }
+# Vendor 0.8.0 dengan `<biz>` nested kembali ke bentuk minimal 0.7: atribut
+# actual_actors/host_storage/privacy_mode_ts dan anak quality_control sengaja
+# dihilangkan karena memicu banner "layanan aman dari Meta" di klien.
+whatsapp-rust = { path = "vendor/whatsapp-rust" }
+# Vendor hanya untuk field `StickerMessage.audioMessage` (sound sticker) yang
+# belum ada di descriptor upstream 0.7.0; lihat LOCAL_FIELDS di build.rs-nya.
+waproto = { path = "vendor/waproto" }
+# `bundled-sqlite` default-nya compile sqlite3.c kedua kali → duplicate symbol
+# dengan `libsql-ffi` (mirror Turso). Diesel resolve simbol sqlite3 dari
+# libsql-ffi; lihat komentar `lib/oktz-wa/Cargo.toml`.
+whatsapp-rust-sqlite-storage = { path = "vendor/wa-sqlite-storage" }
+# vendored: satu assert threading dilonggarkan — sqlite bisa sudah ter-init
+# oleh copy libsqlite3-sys (diesel) di proses yang sama; lihat
+# vendor/libsql/src/local/database.rs.
+libsql = { path = "vendor/libsql" }
+# vendored: tidak emit `rustc-link-lib=sqlite3` — libsql-ffi sudah compile
+# sqlite3.c sendiri; dua copy = duplicate symbol saat link (build statis CI).
+# Diesel resolve simbol sqlite3 dari libsql-ffi.
+libsqlite3-sys = { path = "vendor/libsqlite3-sys" }
+

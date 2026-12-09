@@ -1,0 +1,228 @@
+//! Jadikan member sebagai admin.
+
+use oktz_plugin_api::{AksiPeserta, Ctx, Reply, plugin};
+
+use crate::group::kick::find_participant;
+
+/// `m.quoted ? m.quoted.sender: m.mentionedJid[0]`.
+fn promote_target(ctx: &Ctx) -> Option<String> {
+    if let Some(q) = ctx.quoted() {
+        return Some(q.sender.clone());
+    }
+    ctx.mentioned.first().cloned()
+}
+
+///
+fn no_target(prefix: &str) -> String {
+    format!(
+        "❌ *ᴛᴀʀɢᴇᴛ ᴛɪᴅᴀᴋ ᴅɪᴛᴇᴍᴜᴋᴀɴ*\n\n\
+         > Reply pesan user atau mention!\n\
+         > Contoh: `{prefix}promote @user`"
+    )
+}
+
+const NOT_FOUND: &str = "❌ *ɢᴀɢᴀʟ*\n\n> User tidak ditemukan di grup!";
+const ALREADY_ADMIN: &str = "❌ *ɢᴀɢᴀʟ*\n\n> User sudah menjadi admin!";
+
+#[plugin(
+    name = "promote",
+    alias = ["jadiadmin", "admin"],
+    category = "group",
+    description = "Jadikan member sebagai admin",
+    usage = ".promote @user",
+    example = ".promote @user",
+    cooldown = 5,
+    energi = 0,
+    is_enabled = true,
+    is_owner = false,
+    is_premium = false,
+    is_group = true,
+    is_private = false,
+    is_admin = true,
+    is_bot_admin = true
+)]
+pub fn promote(ctx: Ctx) -> Reply {
+    let Some(target) = promote_target(&ctx) else {
+        return Reply::text(no_target(&ctx.prefix));
+    };
+
+    let Some(p) = find_participant(&ctx.roster.participants, &target) else {
+        return Reply::text(NOT_FOUND);
+    };
+
+    if p.is_admin {
+        return Reply::text(ALREADY_ADMIN);
+    }
+
+    let number = crate::common::tampil_jid(&ctx, &target);
+    match ctx.sock().ubah_peserta(
+        &ctx.chat,
+        std::slice::from_ref(&p.jid),
+        AksiPeserta::Naikkan,
+    ) {
+        Ok(()) => Reply::text(format!("✅ @{number} sekarang menjadi admin!")).with_mentions(
+            crate::common::mention_jid(&ctx, &target)
+                .into_iter()
+                .collect(),
+        ),
+        Err(_) => Reply::text(crate::common::error_template(&ctx)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use oktz_plugin_api::Participant;
+    use oktz_plugin_api::QuotedKind;
+    use oktz_plugin_api::QuotedMessage;
+    use oktz_plugin_api::find;
+    use oktz_plugin_api::registry::GroupRoster;
+    use serde_json::Value;
+    use std::sync::Arc;
+
+    use crate::group::test_sock::CatatSock;
+
+    fn p(jid: &str, admin: bool) -> Participant {
+        Participant {
+            jid: jid.into(),
+            is_admin: admin,
+            is_owner: false,
+            data: Value::Null,
+        }
+    }
+
+    fn ctx_with(target: Option<&str>) -> Ctx {
+        ctx_with_sock(target, Arc::new(CatatSock::default()))
+    }
+
+    fn ctx_with_sock(target: Option<&str>, sock: Arc<CatatSock>) -> Ctx {
+        Ctx {
+            prefix: ".".into(),
+            command: "promote".into(),
+            sender: "628111@s.whatsapp.net".into(),
+            chat: "120363@g.us".into(),
+            is_group: true,
+            mentioned: target.map(|t| vec![t.to_string()]).unwrap_or_default(),
+            roster: GroupRoster {
+                participants: vec![
+                    p("628111@s.whatsapp.net", false),
+                    p("628999@s.whatsapp.net", true),
+                ],
+                is_bot_admin: true,
+            },
+            sock,
+            ..Default::default()
+        }
+    }
+
+    fn body(r: &Reply) -> String {
+        r.without_mutations()
+            .text_body()
+            .unwrap_or_default()
+            .to_string()
+    }
+
+    fn run(ctx: Ctx) -> Reply {
+        (find("promote").unwrap().handler)(ctx)
+    }
+
+    #[test]
+    fn registers_with_the_js_plugin_config() {
+        let e = find("promote").unwrap();
+        assert_eq!(e.meta.name, "promote");
+        assert_eq!(e.meta.alias, ["jadiadmin", "admin"]);
+        assert_eq!(e.meta.category, "group");
+        assert_eq!(e.meta.description, "Jadikan member sebagai admin");
+        assert_eq!(e.meta.usage, ".promote @user");
+        assert_eq!(e.meta.example, ".promote @user");
+        assert_eq!(e.meta.cooldown, 5);
+        assert_eq!(e.meta.energi, 0);
+        assert!(e.meta.is_enabled);
+        assert!(e.meta.is_group && e.meta.is_admin && e.meta.is_bot_admin);
+        assert!(!e.meta.is_private && !e.meta.is_owner && !e.meta.is_premium);
+    }
+
+    #[test]
+    fn every_alias_resolves_back_to_this_plugin() {
+        for a in ["jadiadmin", "admin"] {
+            assert_eq!(
+                find(a).map(|e| e.meta.name.as_str()),
+                Some("promote"),
+                "alias {a}"
+            );
+        }
+    }
+
+    #[test]
+    fn without_quote_or_mention_it_asks_for_a_target() {
+        let r = run(ctx_with(None));
+        assert_eq!(
+            body(&r),
+            "❌ *ᴛᴀʀɢᴇᴛ ᴛɪᴅᴀᴋ ᴅɪᴛᴇᴍᴜᴋᴀɴ*\n\n\
+             > Reply pesan user atau mention!\n\
+             > Contoh: `.promote @user`"
+        );
+    }
+
+    #[test]
+    fn a_missing_participant_is_reported_first() {
+        let r = run(ctx_with(Some("628777@s.whatsapp.net")));
+        assert_eq!(body(&r), NOT_FOUND);
+    }
+
+    #[test]
+    fn an_existing_admin_is_refused() {
+        // Owner juga admin — di versi awal `participant.admin` truthy juga, jadi
+        // cabang "sudah admin" yang capturing, bukan ada cabang owner.
+        let r = run(ctx_with(Some("628999@s.whatsapp.net")));
+        assert_eq!(body(&r), ALREADY_ADMIN);
+    }
+
+    #[test]
+    fn a_plain_member_gets_promoted_with_js_text() {
+        let sock = Arc::new(CatatSock::default());
+        let r = run(ctx_with_sock(Some("628111@s.whatsapp.net"), sock.clone()));
+        assert_eq!(body(&r), "✅ @628111 sekarang menjadi admin!");
+        assert_eq!(
+            *sock.seen.lock().unwrap(),
+            vec![(
+                "120363@g.us".to_string(),
+                vec!["628111@s.whatsapp.net".to_string()],
+                AksiPeserta::Naikkan
+            )]
+        );
+    }
+
+    #[test]
+    fn a_failed_promotion_reports_the_error_template() {
+        let r = run(ctx_with_sock(
+            Some("628111@s.whatsapp.net"),
+            Arc::new(CatatSock {
+                gagal: true,
+                ..Default::default()
+            }),
+        ));
+        assert_eq!(
+            body(&r),
+            crate::common::error_template_bawaan(".", "promote")
+        );
+    }
+
+    #[test]
+    fn a_reply_wins_over_a_mention() {
+        let mut ctx = ctx_with(Some("628111@s.whatsapp.net"));
+        ctx.quoted = Some(QuotedMessage {
+            id: "M1".into(),
+            sender: "628999@s.whatsapp.net".into(),
+            chat: "120363@g.us".into(),
+            text: "hai".into(),
+            kind: QuotedKind::Text,
+            mimetype: None,
+            file_name: None,
+            from_me: false,
+            timestamp: 0,
+        });
+        let r = run(ctx);
+        assert_eq!(body(&r), ALREADY_ADMIN, "quoted admin, bukan mention biasa");
+    }
+}

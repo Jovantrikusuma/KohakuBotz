@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+expected='OktzO|oktznih@outlook.com|OktzO|oktznih@outlook.com'
+
+while read -r local_ref local_sha remote_ref remote_sha; do
+  if [ "$local_sha" = "0000000000000000000000000000000000000000" ]; then
+    continue
+  fi
+  bad=$(git log --format='%an|%ae|%cn|%ce' "$local_sha" | sort -u | grep -v -F -x "$expected" || true)
+  if [ -n "$bad" ]; then
+    echo "Identitas commit tidak diizinkan di $local_ref: $bad" >&2
+    exit 1
+  fi
+done

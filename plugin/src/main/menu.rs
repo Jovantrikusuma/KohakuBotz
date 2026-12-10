@@ -700,19 +700,36 @@ fn varian_3(ctx: &Ctx) -> Reply {
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
     let peran = if ctx.is_owner {
-        "🔥 Owner"
+        "🪶 Owner"
     } else if ctx.is_premium {
-        "👑 Premium"
+        "💠 Premium"
     } else {
-        "😊 User"
+        "🌿 User"
     };
 
     let body = format!(
-        "🥞 *Hello Brother* {}\n\nWelcome to {}, Our bot will help you\n\n\
-🍅 *BOT INFORMATION*\n> 🤖 *Name*: {}\n> ⚙️ *Version*: {}\n> 👨‍💻 *Developer*: {}\n> 🧩 *Library*: `OnigiS`\n\n\
-🍅 *USER INFORMATION*\n> 🧑 *Name*: {}\n> 🥐 *Role*: {peran}\n> 🧀 *Level*: {level}\n> 🍗 *Exp*: {exp}\n> 🍩 *Energi*: {energy}\n> 🎏 *Koin*: {koin}\n> 🍬 *Register*: {}",
+        "✧ {} ✧\n\n\
+Halo, *{}* 🍃\n\
+_\"Aku {}, penjaga Desa Ishigami yang dirakit oleh {}.\"_\n\n\
+╭─〔 🪨 *ɪɴꜰᴏ ʙᴏᴛ* 〕\n\
+│ ∘ Nama    : *{}*\n\
+│ ∘ Versi   : *{}*\n\
+│ ∘ Owner   : *{}*\n\
+│ ∘ Tipe    : Multi-Device\n\
+╰───────────────✧\n\n\
+╭─〔 🌿 *ɪɴꜰᴏ ᴜsᴇʀ* 〕\n\
+│ ∘ Nama    : *{}*\n\
+│ ∘ Status  : {peran}\n\
+│ ∘ Level   : {level}\n\
+│ ∘ Exp     : {exp}\n\
+│ ∘ Energi  : {energy}\n\
+│ ∘ Koin    : {koin}\n\
+│ ∘ Daftar  : {}\n\
+╰───────────────✧",
         sapa(),
+        ctx.push_name,
         bot.bot.name,
+        bot.bot.developer,
         bot.bot.name,
         bot.bot.version,
         bot.bot.developer,
@@ -721,11 +738,7 @@ fn varian_3(ctx: &Ctx) -> Reply {
     );
 
     let daftar = kategori_perintah(ctx);
-    let baris = CardSection::new(format!(
-        "Berikut adalah pilihan nya ({} kategori)",
-        daftar.len()
-    ))
-    .rows(
+    let baris = CardSection::new(format!("✧ Kategori Menu ({} kategori)", daftar.len())).rows(
         daftar
             .iter()
             .map(|(cat, cmds)| {
@@ -733,36 +746,53 @@ fn varian_3(ctx: &Ctx) -> Reply {
                     format!("{} {cat}", emoji(cat)),
                     format!("{pref}menucat {cat}"),
                 )
-                .description(format!("{} command", cmds.len()))
+                .description(format!("∘ {} fitur", cmds.len()))
             })
             .collect::<Vec<_>>(),
     );
 
     let cuaca = cuaca(ctx, "Merangin");
-    Reply::interactive(body)
-        .with_footer("🍔 Silahkan pilih dari salah satu tombol di bawah")
-        .with_header(header_foto_subtitle(ctx, &bot.bot.name))
-        .with_button_card(InteractiveButton::select(
-            &CardList::new("🌿 Daftar Menu", [baris]).icon("DEFAULT"),
-        ))
-        .with_button_card(InteractiveButton::quick_reply(
-            "🪶 Owner",
-            format!("{pref}owner"),
-        ))
-        .with_button_card(InteractiveButton::quick_reply(
-            "📜 Semua Menu",
-            format!("{pref}allmenu"),
-        ))
-        .with_context(
-            CardContext::new()
-                .mention(ctx.sender.clone())
-                .quote(CardQuote::Location {
-                    latitude: 0.0,
-                    longitude: 0.0,
-                    name: cuaca,
-                    thumbnail: thumbnail(ctx, "foto"),
-                }),
-        )
+    let mut kartu = Reply::interactive(body)
+        .with_footer("✦ Pilih menu melalui tombol di bawah ini.")
+        .with_header(header_foto_subtitle(ctx, &bot.bot.name));
+    if crate::owner::setbutton::style_aktif(ctx) == crate::owner::setbutton::STYLE_CUSTOM {
+        kartu = kartu
+            .with_button_card(InteractiveButton::quick_reply(
+                "📜 Semua Menu",
+                format!("{pref}allmenu"),
+            ))
+            .with_button_card(InteractiveButton::quick_reply(
+                "🌿 Kategori",
+                format!("{pref}menucat"),
+            ))
+            .with_button_card(InteractiveButton::quick_reply(
+                "🪶 Owner",
+                format!("{pref}owner"),
+            ));
+    } else {
+        kartu = kartu
+            .with_button_card(InteractiveButton::select(
+                &CardList::new("🌿 Daftar Menu", [baris]).icon("DEFAULT"),
+            ))
+            .with_button_card(InteractiveButton::quick_reply(
+                "🪶 Owner",
+                format!("{pref}owner"),
+            ))
+            .with_button_card(InteractiveButton::quick_reply(
+                "📜 Semua Menu",
+                format!("{pref}allmenu"),
+            ));
+    }
+    kartu.with_context(
+        CardContext::new()
+            .mention(ctx.sender.clone())
+            .quote(CardQuote::Location {
+                latitude: 0.0,
+                longitude: 0.0,
+                name: cuaca,
+                thumbnail: thumbnail(ctx, "foto"),
+            }),
+    )
 }
 
 /// Kartu video dengan satu `single_select` per kategori.

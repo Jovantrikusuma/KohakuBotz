@@ -133,7 +133,7 @@ pub fn tema(ctx: Ctx) -> Reply {
                 (TemaGrup::Wallpaper(data), "Wallpaper dari URL".into())
             }
             Err(e) => {
-                return Reply::text(format!("❌ Gagal mengambil gambar dari URL:\n> _{e}_"))
+                return Reply::text(format!("❌ Gagal mengambil gambar dari URL:\n> _{e:?}_"))
                     .with_reaction("❌");
             }
         }

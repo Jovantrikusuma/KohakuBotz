@@ -627,9 +627,9 @@ fn varian_2(ctx: &Ctx) -> Reply {
 
     let mut daftar = String::new();
     for (cat, cmds) in kategori_perintah(ctx) {
-        daftar.push_str(&format!("╭─〔 {} *{}* 〕\n", emoji(cat), sc(&cat.to_uppercase())));
+        daftar.push_str(&format!("╭─〔 {} *{}* 〕\n", emoji(cat), mono_upper_bold(cat)));
         for cmd in cmds {
-            daftar.push_str(&format!("│ ∘ {pref}{}\n", sc(cmd)));
+            daftar.push_str(&format!("│ ∘ {pref}{cmd}\n"));
         }
         daftar.push_str("╰───────────────✧\n\n");
     }

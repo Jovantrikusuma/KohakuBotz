@@ -29,13 +29,13 @@
 //! `EnergiBalance` yang menulis `user.cooldowns` / `user.energi`. Titik
 //! sambungnya sudah sempit karena keduanya cuma bicara lewat trait.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Mutex, MutexGuard};
 
 use oktz_plugin_api::PluginMeta;
 use oktz_router::gates::{
-    EnergiBalance, EnergiDecision, EnergiSettings, InMemoryCooldowns, InMemoryEnergi,
-    charge_energi, check_cooldown, set_cooldown,
+    CooldownStore, EnergiBalance, EnergiDecision, EnergiSettings, InMemoryCooldowns,
+    InMemoryEnergi, charge_energi, check_cooldown, set_cooldown,
 };
 use serde_json::Value;
 
@@ -63,6 +63,35 @@ struct GateData {
     /// `lastMessageTime` (`slowmode.js:135`) — `chat_sender` → ms terakhir.
     /// Toda del chain, bukan store: JS juga menyimpannya di memori.
     last_message_ms: HashMap<String, i64>,
+    /// `spamTracker` (`plugins/group/antispam.js:93`) — `chat_sender` → state.
+    spam: HashMap<String, SpamEntry>,
+    /// Command yang sedang dieksekusi. Mencegah dua chat menjalankan
+    /// `(sender, plugin)` yang sama sebelum cooldown ditulis.
+    in_flight: HashSet<(String, String)>,
+}
+
+pub struct CommandPermit<'a> {
+    gates: &'a GateState,
+    sender: String,
+    key: String,
+    active: bool,
+}
+
+impl CommandPermit<'_> {
+    /// Selesai sukses: tulis cooldown lalu lepaskan in-flight.
+    pub fn finish(mut self, cooldown_secs: u32, now_ms: i64) {
+        self.gates
+            .finish_command(&self.sender, &self.key, cooldown_secs, now_ms);
+        self.active = false;
+    }
+}
+
+impl Drop for CommandPermit<'_> {
+    fn drop(&mut self) {
+        if self.active {
+            self.gates.finish_command(&self.sender, &self.key, 0, 0);
+        }
+    }
 }
 
 impl GateState {
@@ -99,6 +128,47 @@ impl GateState {
         set_cooldown(&mut data.cooldowns, caller, cmd_key, cooldown_secs, now_ms);
     }
 
+    /// Cek cooldown dan kunci `(sender, plugin)` secara atomik. `None` berarti
+    /// masih cooldown atau command yang sama sedang berjalan.
+    pub fn begin_command(
+        &self,
+        caller: &Caller,
+        cmd_key: &str,
+        cooldown_secs: u32,
+        now_ms: i64,
+    ) -> Option<CommandPermit<'_>> {
+        let mut data = self.lock();
+        data.cooldowns.prune_expired(now_ms);
+        if check_cooldown(&data.cooldowns, caller, cmd_key, cooldown_secs, now_ms).is_some() {
+            return None;
+        }
+        let key = (caller.sender.clone(), cmd_key.to_string());
+        if data.in_flight.contains(&key) {
+            return None;
+        }
+        if data.in_flight.len() >= 1_024 {
+            data.in_flight.clear();
+        }
+        data.in_flight.insert(key.clone());
+        Some(CommandPermit {
+            gates: self,
+            sender: key.0,
+            key: key.1,
+            active: true,
+        })
+    }
+
+    fn finish_command(&self, sender: &str, key: &str, secs: u32, now_ms: i64) {
+        let mut data = self.lock();
+        data.in_flight
+            .remove(&(sender.to_string(), key.to_string()));
+        if secs > 0 {
+            data.cooldowns.prune_expired(now_ms);
+            let end = now_ms.saturating_add(i64::from(secs) * 1000);
+            data.cooldowns.set_cooldown_end(sender, key, end);
+        }
+    }
+
     /// Gate energi (`handler.js:1851-1890`) termasuk potongannya.
     ///
     /// Saldo yang belum pernah tercatat ikut ditulis di sini dengan tier
@@ -123,6 +193,11 @@ impl GateState {
         self.lock().energi.energy(user)
     }
 
+    /// Cermin saldo untuk test/observability. Sumber produksi tetap store.
+    pub fn set_energy(&self, user: &str, value: i64) {
+        self.lock().energi.set_energy(user, value);
+    }
+
     /// `lastMessageTime.get(key) || 0` — `0` berarti "tidak pernah", yang
     /// membuat gate slowmode selalu lolos untuk pesan pertama.
     pub fn last_message_ms(&self, key: &str) -> i64 {
@@ -140,7 +215,8 @@ impl GateState {
             data.last_message_ms
                 .retain(|_, v| now_ms - *v < SLOWMODE_RETAIN_MS);
         }
-        if !data.last_message_ms.contains_key(key) && data.last_message_ms.len() >= SLOWMODE_MAX_KEYS
+        if !data.last_message_ms.contains_key(key)
+            && data.last_message_ms.len() >= SLOWMODE_MAX_KEYS
         {
             let mut urut: Vec<(String, i64)> = data
                 .last_message_ms
@@ -155,6 +231,75 @@ impl GateState {
         data.last_message_ms.insert(key.to_string(), now_ms);
         if data.last_message_ms.capacity() > 4 * data.last_message_ms.len().max(64) {
             data.last_message_ms.shrink_to_fit();
+        }
+    }
+
+    pub fn group_spam_action(
+        &self,
+        key: &str,
+        settings: &GroupSpamSettings,
+        now_ms: i64,
+    ) -> Option<GroupSpamAction> {
+        if !settings.enabled {
+            return None;
+        }
+        const SPAM_MAX_KEYS: usize = 1_024;
+        const SPAM_RETAIN_MS: i64 = 600_000;
+        let mut data = self.lock();
+        if data.spam.len() >= SPAM_MAX_KEYS {
+            data.spam
+                .retain(|_, e| now_ms.saturating_sub(e.last_ms) < SPAM_RETAIN_MS);
+            if data.spam.len() >= SPAM_MAX_KEYS {
+                let mut urut: Vec<(String, i64)> = data
+                    .spam
+                    .iter()
+                    .map(|(k, e)| (k.clone(), e.last_ms))
+                    .collect();
+                urut.sort_unstable_by_key(|(_, t)| *t);
+                for (k, _) in urut.into_iter().take(128) {
+                    data.spam.remove(&k);
+                }
+            }
+        }
+        let entry = data.spam.entry(key.to_string()).or_default();
+        let elapsed = now_ms.saturating_sub(entry.last_ms);
+        if entry.last_ms == 0 {
+            entry.count = 1;
+        } else if elapsed < settings.delay_ms {
+            entry.count = entry.count.saturating_add(1);
+        } else if elapsed > settings.delay_ms.saturating_add(1_000) {
+            entry.count = 1;
+        } else {
+            entry.count = entry.count.saturating_sub(1).max(1);
+        }
+        entry.last_ms = now_ms;
+        if entry.count < 5 {
+            return None;
+        }
+        match settings.action.as_str() {
+            "warning" => {
+                entry.warnings = entry.warnings.saturating_add(1);
+                entry.count = 0;
+                if entry.warnings >= 3 {
+                    entry.warnings = 0;
+                    Some(GroupSpamAction::MaxWarn)
+                } else {
+                    Some(GroupSpamAction::Warn(entry.warnings))
+                }
+            }
+            "kick" => Some(GroupSpamAction::Kick),
+            "delete" => Some(GroupSpamAction::Delete),
+            _ => None,
+        }
+    }
+
+    pub fn clear_spam(&self, key: &str) {
+        self.lock().spam.remove(key);
+    }
+
+    pub fn reset_spam_count(&self, key: &str) {
+        if let Some(e) = self.lock().spam.get_mut(key) {
+            e.count = 0;
         }
     }
 }
@@ -281,6 +426,79 @@ pub fn group_settings_from(entry: &Value) -> oktz_router::group::GroupSettings {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GroupSpamSettings {
+    pub enabled: bool,
+    pub delay_ms: i64,
+    pub action: String,
+}
+
+impl Default for GroupSpamSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            delay_ms: 2_000,
+            action: "warning".into(),
+        }
+    }
+}
+
+pub fn group_spam_settings_from(entry: &Value) -> GroupSpamSettings {
+    GroupSpamSettings {
+        enabled: entry
+            .get("antispam")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        delay_ms: entry
+            .get("antispamDelay")
+            .and_then(Value::as_i64)
+            .unwrap_or(2_000)
+            .clamp(500, 10_000),
+        action: entry
+            .get("antispamAction")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("warning")
+            .to_string(),
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GroupSpamAction {
+    Warn(u32),
+    MaxWarn,
+    Kick,
+    Delete,
+}
+
+pub fn group_spam_eligible(caller: &Caller, settings: &oktz_router::group::GroupSettings) -> bool {
+    if caller.is_admin || caller.is_owner {
+        return false;
+    }
+    if settings.mute {
+        return false;
+    }
+    if settings.mutegc && !caller.is_partner {
+        return false;
+    }
+    if settings.muted_members.is_empty() {
+        return true;
+    }
+    let strip = |v: &str| v.split('@').next().unwrap_or(v).to_string();
+    let sender = strip(&caller.sender);
+    !settings.muted_members.iter().any(|jid| {
+        let muted = strip(jid);
+        muted == sender || muted.ends_with(&sender) || sender.ends_with(&muted)
+    })
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct SpamEntry {
+    count: u32,
+    last_ms: i64,
+    warnings: u32,
+}
+
 // =============================================================================
 // Roster grup → `GroupEnv.participants`
 // =============================================================================
@@ -371,6 +589,60 @@ mod tests {
         assert_eq!(g.cooldown_remaining(&c, "ping", 5, 6_000), None);
         // Command lain punya cooldown sendiri.
         assert_eq!(g.cooldown_remaining(&c, "tebak", 5, 1_000), None);
+    }
+
+    #[test]
+    fn command_permit_memblokir_pemanggilan_kedua_sampai_selesai() {
+        let g = GateState::new();
+        let c = user();
+        let permit = g
+            .begin_command(&c, "ping", 5, 1_000)
+            .expect("pertama lolos");
+        assert!(g.begin_command(&c, "ping", 5, 1_001).is_none());
+        permit.finish(5, 1_002);
+        assert!(g.begin_command(&c, "ping", 5, 1_003).is_none());
+        assert!(g.begin_command(&c, "ping", 5, 6_003).is_some());
+    }
+
+    #[test]
+    fn command_permit_drop_tidak_meninggalkan_lock() {
+        let g = GateState::new();
+        let c = user();
+        drop(g.begin_command(&c, "ping", 0, 1_000));
+        assert!(g.begin_command(&c, "ping", 0, 1_001).is_some());
+    }
+
+    #[test]
+    fn lima_pesan_cepat_memicu_warning_dan_reset() {
+        let g = GateState::new();
+        let s = GroupSpamSettings {
+            enabled: true,
+            delay_ms: 2_000,
+            action: "warning".into(),
+        };
+        for i in 0..4 {
+            assert!(g.group_spam_action("c_u", &s, 1_000 + i).is_none());
+        }
+        assert_eq!(
+            g.group_spam_action("c_u", &s, 1_004),
+            Some(GroupSpamAction::Warn(1))
+        );
+        assert!(g.group_spam_action("c_u", &s, 1_005).is_none());
+    }
+
+    #[test]
+    fn antispam_disabled_dan_admin_tidak_masuk_gate() {
+        let g = GateState::new();
+        let off = GroupSpamSettings::default();
+        for i in 0..10 {
+            assert!(g.group_spam_action("c_u", &off, 1_000 + i).is_none());
+        }
+        let mut c = user();
+        c.is_admin = true;
+        assert!(!group_spam_eligible(
+            &c,
+            &oktz_router::group::GroupSettings::default()
+        ));
     }
 
     #[test]

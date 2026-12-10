@@ -436,33 +436,47 @@ fn unduh_ytdl(http: &dyn HttpGet, kanonik: &str) -> Result<AudioDownload, ()> {
     normalize(&v)
 }
 
-/// Backend SaveTube mp3 — `get_youtube_direct_url` (`youtube.rs`).
-/// Bentuknya `{title, format, url}` tanpa `status`, jadi [`normalize`]
-/// membukanya langsung lewat cabang `url` polos.
-fn unduh_savetube(http: &dyn HttpGet, kanonik: &str) -> Result<AudioDownload, ()> {
-    let v = oktz_scraper::youtube::get_youtube_direct_url(http, kanonik, Some("mp3"))
-        .map_err(|_| ())?;
-    normalize(&v)
+/// ID video 11 karakter dari URL kanonik `watch?v=<id>`.
+pub(crate) fn id_video(kanonik: &str) -> Result<String, ()> {
+    query_param(kanonik, "v").ok_or(())
 }
 
+/// Backend InnerTube — URL `googlevideo` langsung, tanpa agregator.
+pub(crate) fn unduh_langsung(ctx: &Ctx, url: &str) -> Result<AudioDownload, ()> {
+    let kanonik = kanonik(url)?;
+    let id = id_video(&kanonik)?;
+    let format = oktz_scraper::ytplayer::resolve_audio(ctx.http.as_ref(), &id).map_err(|_| ())?;
+    let bentuk = format_from_mime(Some(&Value::String(format.mime.clone())))
+        .unwrap_or_else(|| FORMAT_DEFAULT.to_string());
+    Ok(AudioDownload {
+        title: String::new(),
+        format: bentuk,
+        url: format.url,
+    })
+}
+
+type BackendMp3 = fn(&dyn HttpGet, &str) -> Result<AudioDownload, ()>;
+
 /// `getAudioDownload` + resolver `resolve("youtube")` —
-/// backend mp3 versi awal: `ytdl-native` (lokal) → `izuka` → `nexray`
-/// , ditambah SaveTube. Keempatnya jalan paralel
-/// thread terpisah, yang pertama sukses menang (latensi = backend tercepat,
-/// bukan jumlah); semua gagal = `Err`. Thread yang kalah jalan sampai
-/// selesai lalu buang hasilnya via kanal putus.
+/// backend mp3: player InnerTube → `ytdl-native` (lokal) → `izuka` →
+/// `nexray`. Keempatnya jalan paralel thread terpisah, yang pertama sukses
+/// menang (latensi = backend tercepat, bukan jumlah); semua gagal = `Err`.
+/// Thread yang kalah jalan sampai selesai lalu buang hasilnya via kanal putus.
 ///
-/// `Keterbatasan:` InnerTube `youtubei/v1/player` (ANDROID, `adaptiveFormats`
-/// audio) tidak ditambah: SaveTube sudah memberi URL langsung lewat
-/// scraper yang teruji, sedangkan player butuh pemeliharaan versi klien +
-/// risiko decipher `n`. Upgrade path: bila SaveTube melambat, tambah
-/// player langsung sebagai backend pertama dengan signature yang sama.
+/// SaveTube dicopot: `downloadUrl`-nya sekarang `/file/` yang 302 ke HTML.
 pub(crate) fn unduh_audio(ctx: &Ctx, url: &str) -> Result<AudioDownload, ()> {
     let kanonik = kanonik(url)?;
     let http = ctx.http.clone();
     let (tx, rx) = std::sync::mpsc::channel();
-    let backend: [fn(&dyn HttpGet, &str) -> Result<AudioDownload, ()>; 4] =
-        [unduh_ytdl, unduh_savetube, unduh_izuka, unduh_nexray];
+    let backend: [BackendMp3; 3] = [unduh_ytdl, unduh_izuka, unduh_nexray];
+    let total = backend.len() + 1;
+    let tx_langsung = tx.clone();
+    let ctx_langsung = ctx.clone();
+    let url_langsung = url.to_string();
+    std::thread::spawn(move || {
+        let _ = tx_langsung.send(unduh_langsung(&ctx_langsung, &url_langsung));
+    });
+
     for f in backend {
         let tx = tx.clone();
         let http = http.clone();
@@ -478,7 +492,7 @@ pub(crate) fn unduh_audio(ctx: &Ctx, url: &str) -> Result<AudioDownload, ()> {
             Ok(audio) => return Ok(audio),
             Err(()) => {
                 gagal += 1;
-                if gagal == backend.len() {
+                if gagal == total {
                     break;
                 }
             }
@@ -999,6 +1013,116 @@ mod tests {
         let r = run(Stub::offline(), "https://youtube.com/watch?v=dQw4w9WgXcQ");
         assert_eq!(text_of(&r), GAGAL);
         assert_eq!(reaksi(&r), Some("❌"));
+    }
+
+    #[derive(Debug)]
+    struct StubPlayer {
+        terakhir: std::sync::Mutex<Option<Value>>,
+    }
+
+    impl StubPlayer {
+        fn baru() -> Self {
+            Self {
+                terakhir: std::sync::Mutex::new(None),
+            }
+        }
+    }
+
+    fn player_body() -> Value {
+        serde_json::json!({
+            "playabilityStatus": {"status": "OK"},
+            "streamingData": {
+                "formats": [],
+                "adaptiveFormats": [{
+                    "itag": 140,
+                    "height": 0,
+                    "mimeType": "audio/mp4; codecs=\"mp4a.40.2\"",
+                    "contentLength": "3449447",
+                    "url": "https://rr1.googlevideo.com/audioplayback?itag=140"
+                }]
+            }
+        })
+    }
+
+    impl HttpGet for StubPlayer {
+        fn get(&self, _: &str) -> Result<HttpResponse, HttpError> {
+            Err(HttpError {
+                message: "stub tanpa GET".into(),
+            })
+        }
+        fn post_json(&self, _: &str, body: &Value) -> Result<HttpResponse, HttpError> {
+            *self.terakhir.lock().unwrap() = Some(body.clone());
+            Ok(HttpResponse {
+                status: 200,
+                body: HttpBody::Bytes {
+                    data: Arc::from(player_body().to_string().into_bytes()),
+                    mimetype: Some("application/json".into()),
+                },
+                headers: vec![],
+            })
+        }
+        fn post_form(&self, _: &str, _: &str) -> Result<HttpResponse, HttpError> {
+            Err(HttpError {
+                message: "stub tanpa post_form".into(),
+            })
+        }
+        fn post_multipart(
+            &self,
+            _: &str,
+            _: &[(&str, HttpBody)],
+        ) -> Result<HttpResponse, HttpError> {
+            Err(HttpError {
+                message: "stub tanpa multipart".into(),
+            })
+        }
+    }
+
+    fn ctx_player() -> Ctx {
+        Ctx {
+            prefix: ".".into(),
+            command: "ytmp3".into(),
+            sender: "628111@s.whatsapp.net".into(),
+            chat: "628111@s.whatsapp.net".into(),
+            text: "https://youtube.com/watch?v=dQw4w9WgXcQ".into(),
+            args: vec!["https://youtube.com/watch?v=dQw4w9WgXcQ".into()],
+            http: Arc::new(StubPlayer::baru()),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn unduh_langsung_mengirim_id_video_bukan_url() {
+        let http = Arc::new(StubPlayer::baru());
+        let ctx = Ctx {
+            http: http.clone(),
+            ..ctx_player()
+        };
+        unduh_langsung(&ctx, "https://youtube.com/watch?v=dQw4w9WgXcQ").unwrap();
+        let body = http
+            .terakhir
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("player dipanggil");
+        assert_eq!(body["videoId"], "dQw4w9WgXcQ");
+    }
+
+    #[test]
+    fn unduh_audio_cukup_dengan_player() {
+        let ctx = ctx_player();
+        let audio = unduh_audio(&ctx, "https://youtube.com/watch?v=dQw4w9WgXcQ").unwrap();
+        assert_eq!(
+            audio.url,
+            "https://rr1.googlevideo.com/audioplayback?itag=140"
+        );
+    }
+
+    #[test]
+    fn format_audio_diambil_dari_mime() {
+        let ctx = ctx_player();
+        let audio = unduh_audio(&ctx, "https://youtube.com/watch?v=dQw4w9WgXcQ").unwrap();
+        assert_eq!(audio.format, "m4a");
+        assert_eq!(mimetype_for(&audio.format), "audio/mp4");
     }
 
     #[test]

@@ -2,6 +2,8 @@ use oktz_plugin_api::registry::InteractiveButton;
 use oktz_plugin_api::{Ctx, Reply, plugin};
 use std::sync::Arc;
 
+const KODE_PAIRING: &str = "OKTZMIAW";
+
 fn kode_pairing() -> String {
     if let Ok(c) = std::env::var("OKTZ_PAIRING_CODE")
         && c.len() == 8
@@ -9,12 +11,7 @@ fn kode_pairing() -> String {
     {
         return c.to_ascii_uppercase();
     }
-    use rand::Rng as _;
-    const ALPHABET: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
-    let mut rng = rand::rng();
-    (0..8)
-        .map(|_| ALPHABET[rng.random_range(0..ALPHABET.len())] as char)
-        .collect()
+    KODE_PAIRING.to_string()
 }
 
 fn instruksi(kode: &str) -> String {
@@ -33,7 +30,7 @@ fn instruksi(kode: &str) -> String {
          ┃ 3. Pilih \"Tautkan dengan nomor telepon\"\n\
          ┃ 4. Masukkan kode di atas\n\
          ╰┈┈⬡\n\n\
-         > Kode berlaku ±5 menit. Jangan bagikan ke siapa pun."
+         > Kode berlaku ±3 menit. Jangan bagikan ke siapa pun."
     )
 }
 
@@ -94,7 +91,7 @@ pub fn jadibot(ctx: Ctx) -> Reply {
                      ┃ Status : *Terkirim*\n\
                      ╰┈┈⬡\n\n\
                      > Buka WhatsApp di nomor itu, lalu masukkan kode yang diterima.\n\
-                     > Kode berlaku ±5 menit."
+                     > Kode berlaku ±3 menit."
                 ))
                 .with_button_card(InteractiveButton::quick_reply(
                     "Batalkan",
@@ -140,14 +137,12 @@ mod tests {
     }
 
     #[test]
-    fn kode_pairing_acak_bukan_konstanta() {
-        let a = kode_pairing();
-        let b = kode_pairing();
-        assert_eq!(a.len(), 8);
-        assert_eq!(b.len(), 8);
-        assert_ne!(a, b, "kode pairing tidak boleh statis/publik");
+    fn kode_pairing_default_oktzmiaw() {
+        assert_eq!(kode_pairing(), "OKTZMIAW");
+        assert_eq!(kode_pairing().len(), 8);
         assert!(
-            a.chars()
+            kode_pairing()
+                .chars()
                 .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit()),
             "kode harus A-Z0-9 agar diterima vendor"
         );

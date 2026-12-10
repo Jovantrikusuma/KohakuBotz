@@ -10,8 +10,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use whatsapp_rust::prelude::{BotHandle, Client};
 
-pub const KODE_TTL: Duration = Duration::from_secs(300);
-pub const RESERVATION_TTL: Duration = Duration::from_secs(330);
+pub const KODE_TTL: Duration = Duration::from_secs(180);
+pub const RESERVATION_TTL: Duration = Duration::from_secs(210);
 pub const KONEKSI_TTL: Duration = Duration::from_secs(60);
 
 pub trait Notifier: Send + Sync + std::fmt::Debug {
@@ -1168,13 +1168,14 @@ async fn proses_pairing(
             }
             Ok(crate::pairing_run::PairEvent::Failed(e)) => {
                 tracing::warn!(error = %e, owner, number, "pairing jadibot ditolak WhatsApp");
+                let alasan = format!("pairing gagal: {e}");
                 gagal_pairing(
                     &inti,
                     &owner,
                     &number,
                     handle.take(),
                     generation,
-                    "pairing gagal",
+                    &alasan,
                     &notif,
                 )
                 .await;
@@ -1203,7 +1204,7 @@ async fn proses_pairing(
                 &number,
                 handle.take(),
                 generation,
-                "kode pairing kedaluwarsa (5 menit)",
+                "kode pairing kedaluwarsa (3 menit)",
                 &notif,
             )
             .await;
@@ -1612,8 +1613,8 @@ mod tests {
     }
 
     #[test]
-    fn kode_berlaku_lima_menit() {
-        assert_eq!(KODE_TTL, Duration::from_secs(300));
+    fn kode_berlaku_tiga_menit() {
+        assert_eq!(KODE_TTL, Duration::from_secs(180));
         assert!(RESERVATION_TTL > KODE_TTL);
     }
 

@@ -18,6 +18,7 @@
 pub mod aio;
 pub mod btch;
 pub mod claudehaiku;
+pub mod clotheschange;
 pub mod common;
 pub mod dafont;
 pub mod dailymotion;
@@ -80,3 +81,4 @@ pub mod wwchar;
 pub mod youtube;
 pub mod yt;
 pub mod ytdl;
+pub mod ytplayer;

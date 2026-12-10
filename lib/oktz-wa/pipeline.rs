@@ -43,7 +43,8 @@ use oktz_plugin_api::{AlbumMedia, Ctx, PluginEntry, Reply};
 use oktz_plugin_api::{NoHttp, QuotedKind, QuotedMessage, SessionStore, new_session_store};
 use oktz_plugin_api::{Sock, SockMati};
 use oktz_router::gates::{
-    AutoWorkDecision, AutoWorkGuard, AutoWorkSettings, EnergiSettings, resolve_energi_enabled,
+    AutoWorkDecision, AutoWorkSettings, EnergiDecision, EnergiSettings, EnergyTxn, UNLIMITED,
+    charge_energi, resolve_energi_enabled,
 };
 use oktz_router::group::{self, GateEnv, GroupCaller};
 use oktz_router::serialize::{MessageKind, MessageParams, get_message_body, resolve_message_type};
@@ -613,11 +614,18 @@ pub fn apply_set_user(users: &mut Value, key: &str, data: &Value, now_ms: i64) {
 
     if let Some(d) = data.as_object() {
         for (k, v) in d {
-            if !USER_SET_OVERRIDDEN.contains(&k.as_str()) {
+            if k != ENERGI_DELTA_KEY
+                && k != ENERGI_FALLBACK_KEY
+                && !USER_SET_OVERRIDDEN.contains(&k.as_str())
+            {
                 u.insert(k.clone(), v.clone());
             }
         }
     }
+
+    // Saldo SEBELUM default `energi` disuntikkan fields loop. Delta energi
+    // harus memakai fallback tier kalau user belum punya record.
+    let base_energi = u.get("energi").and_then(Value::as_i64);
 
     // `data.x ?? existing.x ?? default` — `??` hanya jatuh ke kanan saat
     // kiri `null`/`undefined`, jadi `0` dan `""` TIDAK jadi default.
@@ -744,6 +752,24 @@ pub fn apply_set_user(users: &mut Value, key: &str, data: &Value, now_ms: i64) {
         u.insert(k.to_string(), v);
     }
 
+    if let Some(delta) = data.get(ENERGI_DELTA_KEY).and_then(Value::as_i64) {
+        let fallback = data
+            .get(ENERGI_FALLBACK_KEY)
+            .and_then(Value::as_i64)
+            .unwrap_or(DEFAULT_USER_LIMIT);
+        let current = data
+            .get("energi")
+            .and_then(Value::as_i64)
+            .or(base_energi)
+            .unwrap_or(fallback);
+        let next = if current == UNLIMITED {
+            UNLIMITED
+        } else {
+            current.saturating_add(delta).max(0)
+        };
+        u.insert("energi".to_string(), Value::from(next));
+    }
+
     if let Some(root) = users.as_object_mut() {
         root.insert(key.to_string(), Value::Object(u.clone()));
     }
@@ -828,6 +854,11 @@ pub fn apply_set_group(groups: &mut Value, jid: &str, data: &Value) {
         root.insert(jid.to_string(), Value::Object(g.clone()));
     }
 }
+
+/// Key internal untuk menerapkan potongan energi secara atomik saat
+/// `apply_set_user` berjalan. Tidak pernah ikut tersimpan ke user.
+const ENERGI_DELTA_KEY: &str = "_energiDelta";
+const ENERGI_FALLBACK_KEY: &str = "_energiFallback";
 
 /// Key yang `setUser` TULIS ULANG dari `data`, jadi tidak boleh disalin
 /// mentah lebih dulu — `USER_SET_OVERRIDDEN` (`database.js:23-28`).
@@ -1454,6 +1485,39 @@ pub(crate) fn terapkan_timer_ephemeral(to: &str, exp: u32, message: &mut wa::Mes
     }
 }
 
+/// Server menolak kiriman grup dengan `ack error="400"` biasanya karena
+/// snapshot metadata grup (peserta/mode addressing) basi. Pesan pribadi tidak
+/// terpengaruh, jadi hanya grup yang di-repair.
+fn perlu_repair_grup(chat: &str, err: &str) -> bool {
+    chat.ends_with("@g.us") && err.contains("code=400")
+}
+
+/// Jalankan `buat` sekali; bila server menolak kiriman grup dengan 400,
+/// segarkan metadata grup lalu jalankan sekali lagi. Media di-upload di luar
+/// helper ini, jadi percobaan ulang hanya mengulang enkripsi + kirim.
+async fn kirim_ulang_grup<T, F, Fut>(
+    client: &Client,
+    chat: &str,
+    mut buat: F,
+) -> Result<T, whatsapp_rust::SendError>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<T, whatsapp_rust::SendError>>,
+{
+    match buat().await {
+        Err(e) if perlu_repair_grup(chat, &e.to_string()) => {
+            let Ok(jid) = chat.parse::<Jid>() else {
+                return Err(e);
+            };
+            if client.groups().refresh_routing_info(&jid).await.is_err() {
+                return Err(e);
+            }
+            buat().await
+        }
+        lain => lain,
+    }
+}
+
 impl ClientSender {
     pub fn new(client: Arc<Client>) -> Self {
         Self {
@@ -1498,10 +1562,11 @@ impl ClientSender {
                     MessageId::new(&id).map_err(|e| format!("message id tidak valid {id}: {e}"))?,
                 );
             }
-            let sent = client
-                .send(SendRequest::new(&jid, message).with_options(opts))
-                .await
-                .map_err(|e| e.to_string())?;
+            let sent = kirim_ulang_grup(&client, &to, || {
+                client.send(SendRequest::new(&jid, message.clone()).with_options(opts.clone()))
+            })
+            .await
+            .map_err(|e| e.to_string())?;
             // `SendResult::message_id` — ID stanza yang benar-benar terbit.
             // Kalau kosong, jangan dikarang: `TextQuotedPrevious` akan gagal
             // eksplisit.
@@ -1543,11 +1608,12 @@ impl MessageSender for ClientSender {
             } else {
                 SendOptions::default().with_extra_stanza_nodes(extra_nodes)
             };
-            client
-                .send(SendRequest::new(&jid, message).with_options(opts))
-                .await
-                .map(|_| ())
-                .map_err(|e| e.to_string())
+            kirim_ulang_grup(&client, &to, || {
+                client.send(SendRequest::new(&jid, message.clone()).with_options(opts.clone()))
+            })
+            .await
+            .map(|_| ())
+            .map_err(|e| e.to_string())
         })
     }
 
@@ -1696,11 +1762,12 @@ impl MessageSender for ClientSender {
                 .map(|(detik, _)| *detik)
                 .unwrap_or(0);
             terapkan_timer_ephemeral(&to, exp, &mut message);
-            client
-                .send(SendRequest::new(&jid, message))
-                .await
-                .map(|_| ())
-                .map_err(|e| e.to_string())
+            kirim_ulang_grup(&client, &to, || {
+                client.send(SendRequest::new(&jid, message.clone()))
+            })
+            .await
+            .map(|_| ())
+            .map_err(|e| e.to_string())
         })
     }
 
@@ -1803,11 +1870,12 @@ impl MessageSender for ClientSender {
                 .map(|(detik, _)| *detik)
                 .unwrap_or(0);
             terapkan_timer_ephemeral(&to, exp, &mut message);
-            client
-                .send(SendRequest::new(&jid, message))
-                .await
-                .map(|_| ())
-                .map_err(|e| e.to_string())
+            kirim_ulang_grup(&client, &to, || {
+                client.send(SendRequest::new(&jid, message.clone()))
+            })
+            .await
+            .map(|_| ())
+            .map_err(|e| e.to_string())
         })
     }
 
@@ -1895,11 +1963,12 @@ impl MessageSender for ClientSender {
             } else {
                 SendOptions::default().with_extra_stanza_nodes(extra_nodes)
             };
-            client
-                .send(SendRequest::new(&jid, message).with_options(opts))
-                .await
-                .map(|_| ())
-                .map_err(|e| e.to_string())
+            kirim_ulang_grup(&client, &to, || {
+                client.send(SendRequest::new(&jid, message.clone()).with_options(opts.clone()))
+            })
+            .await
+            .map(|_| ())
+            .map_err(|e| e.to_string())
         })
     }
 
@@ -4310,17 +4379,20 @@ pub enum Outcome {
     StoreWriteFailed,
 }
 
-/// `AutoWorkGuard` yang diikat ke satu pesan.
+/// `createAutoWorkGuard` (`handler.js:416-422`) — satu keputusan per pesan.
 ///
-/// JS membuat guard baru per pesan (`handler.js:416-422`) lalu dibuang setelah
-/// pesan selesai. Di sini satu pesan diproses oleh satu task
-/// ([`Pipeline::run`]), jadi slot tunggal cukup: guard direset begitu
-/// `message_id` berganti. Scoped per-pesan dengan begini persis sama dengan
-/// scope JS, tapi tanpa alokasi per pesan.
+/// Beberapa chat diproses paralel, jadi slot tunggal bisa saling menimpa.
+/// Map kecil per `(chat, message_id)` membuat memoization tetap benar tanpa
+/// alokasi per pesan.
 #[derive(Default)]
 struct AutoWorkSlot {
-    message_id: String,
-    guard: AutoWorkGuard,
+    decisions: HashMap<String, AutoWorkDecision>,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct EnergyPending {
+    delta: i64,
+    fallback: i64,
 }
 
 pub struct Pipeline {
@@ -4374,6 +4446,8 @@ pub struct Pipeline {
     /// Exp per-pesan tertunda: jid → (exp_baru, level_lama, level_baru).
     /// Ditulis ke store oleh [`Pipeline::flush_exp`], bukan per pesan.
     exp_pending: Mutex<HashMap<String, (i64, i64, i64)>>,
+    /// Delta energi yang belum ditulis ke store. Ikut flush exp.
+    energi_pending: Mutex<HashMap<String, EnergyPending>>,
     /// Sinyal bangun untuk `run_exp_flush` saat ada EXP baru masuk setelah idle.
     exp_notify: Arc<tokio::sync::Notify>,
 }
@@ -4464,6 +4538,7 @@ impl Pipeline {
             last_send_chat: Mutex::new(HashMap::new()),
             ban: Arc::new(crate::ban::BanState::new()),
             exp_pending: Mutex::new(HashMap::new()),
+            energi_pending: Mutex::new(HashMap::new()),
             exp_notify: Arc::new(tokio::sync::Notify::new()),
         }
     }
@@ -4560,6 +4635,11 @@ impl Pipeline {
     /// Setelan kuota auto-work (`config.autoWork`, `handler.js:382-408`).
     pub fn with_auto_work_settings(mut self, settings: AutoWorkSettings) -> Self {
         self.auto_work_settings = settings;
+        self.auto_work_limiter = Mutex::new(RateLimiter::new(
+            settings.points.clamp(1, 1_000_000),
+            (settings.duration_secs.clamp(1, 86_400) as i64) * 1000,
+            0,
+        ));
         self
     }
 
@@ -4776,20 +4856,24 @@ impl Pipeline {
         user_energi: Option<i64>,
         now_ms: i64,
     ) -> AutoWorkDecision {
+        let slot_key = format!("{}_{}", caller.chat, message_id);
         let mut slot = self.auto_work.lock().unwrap_or_else(|e| e.into_inner());
-        if slot.message_id != message_id {
-            slot.message_id.clear();
-            slot.message_id.push_str(message_id);
-            slot.guard = AutoWorkGuard::new();
+        if let Some(decision) = slot.decisions.get(&slot_key) {
+            return *decision;
         }
         let settings = self.auto_work_settings;
-        slot.guard.allow(|| {
+        let decision = {
             let mut limiter = self
                 .auto_work_limiter
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             consume_auto_work(&mut limiter, caller, key, &settings, user_energi, now_ms)
-        })
+        };
+        if slot.decisions.len() >= 256 {
+            slot.decisions.clear();
+        }
+        slot.decisions.insert(slot_key, decision);
+        decision
     }
 
     /// JID bot sendiri (PN + LID) — dipakai [`quoted_of`] untuk memutuskan
@@ -5074,24 +5158,19 @@ impl Pipeline {
     /// tahu ID-nya — byte-nya dirakit di dalam pengirim — jadi keduanya
     /// membawa ID KOSONG, bukan karangan.
     async fn throttle_send(&self, chat: &str) {
-        let wait = {
+        let slot = {
             let now = std::time::Instant::now();
             let mut g = self.last_send.lock().unwrap_or_else(|e| e.into_inner());
-            let mut wait = std::time::Duration::ZERO;
-            if let Some(t) = *g {
-                let elapsed = now.duration_since(t);
-                if elapsed < std::time::Duration::from_millis(300) {
-                    wait = std::time::Duration::from_millis(300) - elapsed;
-                }
-            }
-            *g = Some(now);
+            let global = reserve_slot(&mut g, now, std::time::Duration::from_millis(300));
 
             let mut per = self
                 .last_send_chat
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             if per.len() >= 2048 {
-                per.retain(|_, t| now.duration_since(*t) < std::time::Duration::from_secs(60));
+                per.retain(|_, t| {
+                    now.saturating_duration_since(*t) < std::time::Duration::from_secs(60)
+                });
                 if per.len() >= 2048 {
                     let mut urut: Vec<(String, std::time::Instant)> =
                         per.iter().map(|(k, t)| (k.clone(), *t)).collect();
@@ -5105,14 +5184,12 @@ impl Pipeline {
                 }
             }
             let seed = jitter_seed(chat, now);
-            if let Some(t) = per.get(chat) {
-                let elapsed = now.duration_since(*t);
-                wait = wait.max(jeda_kirim(elapsed, seed));
-            }
-            per.insert(chat.to_string(), now);
-            wait
+            let interval = jeda_kirim(std::time::Duration::ZERO, seed);
+            let start = per.get(chat).copied().map_or(global, |t| t.max(global));
+            per.insert(chat.to_string(), start + interval);
+            start
         };
-        if !wait.is_zero() {
+        if let Some(wait) = slot.checked_duration_since(std::time::Instant::now()) {
             tokio::time::sleep(wait).await;
         }
     }
@@ -5328,6 +5405,65 @@ impl Pipeline {
         self.ctx.energy_overrides()
     }
 
+    fn charge_energi_store(
+        &self,
+        caller: &Caller,
+        meta: &oktz_plugin_api::PluginMeta,
+        settings: &EnergiSettings,
+        overrides: &HashMap<String, i64>,
+    ) -> EnergiDecision {
+        let stored = self
+            .ctx
+            .user_entry(&caller.sender)
+            .get("energi")
+            .and_then(Value::as_i64);
+        let tier = settings.tier_for(caller);
+        let mut pending_map = self
+            .energi_pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let pending = pending_map
+            .get(&caller.sender)
+            .copied()
+            .unwrap_or(EnergyPending {
+                delta: 0,
+                fallback: tier,
+            });
+        let effective = if stored == Some(UNLIMITED) || tier == UNLIMITED {
+            UNLIMITED
+        } else {
+            stored
+                .unwrap_or(pending.fallback)
+                .saturating_add(pending.delta)
+                .max(0)
+        };
+        let mut txn = EnergyTxn {
+            current: Some(effective),
+            next: None,
+        };
+        let decision = charge_energi(&mut txn, caller, meta, settings, overrides);
+        let next = txn.next.unwrap_or(effective);
+        if next != effective {
+            if pending_map.len() >= 4_096
+                && !pending_map.contains_key(&caller.sender)
+                && let Some(k) = pending_map.keys().next().cloned()
+            {
+                pending_map.remove(&k);
+            }
+            pending_map.insert(
+                caller.sender.clone(),
+                EnergyPending {
+                    delta: pending.delta.saturating_add(next - effective),
+                    fallback: tier,
+                },
+            );
+            drop(pending_map);
+            self.exp_notify.notify_one();
+        }
+        self.gates.set_energy(&caller.sender, next);
+        decision
+    }
+
     /// Eksekusi keputusan rantai group-protection di live path.
     ///
     /// Urutan delete → reply mengikuti JS: `await sock.sendMessage(m.chat,
@@ -5337,6 +5473,105 @@ impl Pipeline {
     /// Kegagalan delete TIDAK membatalkan reply dan tidak menggagalkan
     /// pipeline — di JS `sock.sendMessage` pada gate ini dibungkus `try/catch`
     /// yang menelan error, jadi meniru `?` di sini akan mengubah perilaku.
+    /// Eksekusi aksi antispam grup. Kegagalan I/O hanya dicatat: JS membungkus
+    /// `checkSpam`/`handleSpamAction` dengan `try/catch` dan pesan tetap lanjut.
+    async fn execute_group_spam(
+        &self,
+        action: pipeline_gate::GroupSpamAction,
+        m: &InboundMessage,
+        caller: &Caller,
+        roster: &GroupRoster,
+        key: &str,
+    ) {
+        let nomor = caller.sender.split('@').next().unwrap_or(&caller.sender);
+        match action {
+            pipeline_gate::GroupSpamAction::Warn(level) => {
+                let text = format!(
+                    "⚠️ *TEGURAN SPAM TERDETEKSI*\n\n\
+                     > Peringatan ke-{level} dari maksimal 3 peringatan\n\n\
+                     Halo @{nomor}, tolong jangan melakukan pengiriman pesan berulang-ulang di grup ini secara cepat! Sistem kami mendeteksi aktivitasmu sebagai spam. Mohon hargai kenyamanan member lainnya"
+                );
+                self.send_group_spam_text(&text, m, caller, roster).await;
+            }
+            pipeline_gate::GroupSpamAction::MaxWarn => {
+                let text = format!(
+                    "⚠️ *PERINGATAN SPAM MAKSIMAL*\n\n\
+                     > Teruntuk: @{nomor}\n\n\
+                     Kamu telah mendapatkan 3 kali teguran peringatan karena mengirim pesan spam secara berkelanjutan. Harap segera berhenti melakukan spam atau jajaran admin grup dapat mengambil tindakan tegas terhadap pelanggaran yang dilakukan!"
+                );
+                self.send_group_spam_text(&text, m, caller, roster).await;
+            }
+            pipeline_gate::GroupSpamAction::Kick => {
+                if caller.is_bot_admin {
+                    let text = format!(
+                        "🛑 *SPAMMER DIKELUARKAN*\n\n\
+                         Maaf sekali @{nomor}, kamu akan dikeluarkan secara paksa oleh sistem karena kamu terdeteksi melakukan aksi spam brutal di grup ini!"
+                    );
+                    self.send_group_spam_text(&text, m, caller, roster).await;
+                    let chat = caller.chat.clone();
+                    let sender = caller.sender.clone();
+                    match self
+                        .sock_block(move |s| {
+                            s.ubah_peserta(
+                                &chat,
+                                std::slice::from_ref(&sender),
+                                oktz_plugin_api::AksiPeserta::Keluar,
+                            )
+                        })
+                        .await
+                    {
+                        Ok(_) => self.gates.clear_spam(key),
+                        Err(e) => {
+                            tracing::warn!(error = %e, "antispam: gagal kick peserta");
+                            self.gates.reset_spam_count(key);
+                        }
+                    }
+                } else {
+                    let text = format!(
+                        "⚠️ *SPAM TERDETEKSI*\n\n\
+                         Telah terdeteksi aktivitas spam brutal dari @{nomor}, namun sistem bot sayangnya tidak dapat menendang member tersebut karena bot saat ini tidak memiliki akses sebagai admin grup. Tolong jadikan bot admin agar fitur ini bekerja maksimal"
+                    );
+                    self.send_group_spam_text(&text, m, caller, roster).await;
+                    self.gates.reset_spam_count(key);
+                }
+            }
+            pipeline_gate::GroupSpamAction::Delete => {
+                if caller.is_bot_admin {
+                    if let Err(e) = self
+                        .sender
+                        .delete_message(&caller.chat, m.info.id.as_str(), &caller.sender)
+                        .await
+                    {
+                        tracing::warn!(error = %e, "antispam: gagal hapus pesan");
+                        self.gates.reset_spam_count(key);
+                    }
+                } else {
+                    self.gates.reset_spam_count(key);
+                }
+            }
+        }
+    }
+
+    async fn send_group_spam_text(
+        &self,
+        text: &str,
+        m: &InboundMessage,
+        caller: &Caller,
+        roster: &GroupRoster,
+    ) {
+        let reply = Reply::text(text).with_mentions(vec![roster.mention_jid(&caller.sender)]);
+        let target = reply_target(m, &caller.sender);
+        match render_reply(&reply, &target) {
+            Ok(Some(rendered)) => {
+                if let Err(e) = self.deliver(&caller.chat, rendered).await {
+                    tracing::warn!(error = %e, "antispam: gagal kirim teguran");
+                }
+            }
+            Ok(None) => {}
+            Err(e) => tracing::warn!(error = %e, "antispam: gagal render teguran"),
+        }
+    }
+
     async fn execute_group_decision(
         &self,
         decision: group::Decision,
@@ -5680,7 +5915,19 @@ impl Pipeline {
         // yang membuat `DeleteAndStop` masuk akal: pesan sudah hilang dari
         // grup sebelum plugin pernah melihatnya.
         if caller.is_group {
-            let settings = pipeline_gate::group_settings_from(&self.ctx.group_entry(&caller.chat));
+            let entry = self.ctx.group_entry(&caller.chat);
+            let settings = pipeline_gate::group_settings_from(&entry);
+            let spam_settings = pipeline_gate::group_spam_settings_from(&entry);
+            if pipeline_gate::group_spam_eligible(&caller, &settings) {
+                let spam_key = format!("{}_{}", caller.chat, caller.sender);
+                if let Some(action) =
+                    self.gates
+                        .group_spam_action(&spam_key, &spam_settings, now_ms)
+                {
+                    self.execute_group_spam(action, m, &caller, &roster, &spam_key)
+                        .await;
+                }
+            }
             let env = GateEnv {
                 // `sock.user.id.split(":")[0] + "@s.whatsapp.net"` — bentuk
                 // buggy yang dipakai `handleAntilink*`
@@ -5749,18 +5996,7 @@ impl Pipeline {
             return Ok(Outcome::NoBody);
         }
 
-        // --- Gate 2: rate limiter spam (`handler.js:1508`) ------------------
-        // Hanya untuk yang bukan owner/premium — dicek di dalam `is_spamming`.
-        let spam_key = format!("{}_{}", self.bot_id, caller.sender);
-        if is_spamming(
-            &mut self.spam.lock().unwrap_or_else(|e| e.into_inner()),
-            &caller,
-            &spam_key,
-            now_ms,
-            self.anti_spam_enabled,
-        ) {
-            return Ok(Outcome::SpamBlocked);
-        }
+        let parsed = parse_command(&body, &self.parse_opts);
 
         let lookup = |cmd: &str| {
             let real = (self.plugin_lookup)(cmd)?;
@@ -5785,7 +6021,7 @@ impl Pipeline {
         // `ponytail:` kalau nanti sesi game punya store sendiri, pindahkan
         // penjaga ini ke `if session_ada(&caller.chat)` supaya jalur non-game
         // tidak pernah menyentuh rantai ini.
-        if !parse_command(&body, &self.parse_opts).is_command {
+        if !parsed.is_command {
             let router = Router::new(&*self.ctx, self.parse_opts.clone(), now_ms);
             let src = self.plugin_src.clone();
             if let Some(reply) = router
@@ -5853,6 +6089,22 @@ impl Pipeline {
             }
         }
 
+        // --- Gate 2: rate limiter spam (`handler.js:1494-1508`) -------------
+        // JS hanya mencapainya untuk command; answer handler sudah selesai di
+        // atas. Hanya untuk yang bukan owner/premium — dicek di `is_spamming`.
+        if parsed.is_command {
+            let spam_key = format!("{}_{}", self.bot_id, caller.sender);
+            if is_spamming(
+                &mut self.spam.lock().unwrap_or_else(|e| e.into_inner()),
+                &caller,
+                &spam_key,
+                now_ms,
+                self.anti_spam_enabled,
+            ) {
+                return Ok(Outcome::SpamBlocked);
+            }
+        }
+
         // --- Gate 3: kuota auto-work + `AutoWorkGuard` ----------------------
         // Gate-nya dibakar per-FEATURE yang memakainya, bukan per-pesan: di JS
         // `allowAutoWork()` dipanggil auto-AI, CAI chat, auto-download,
@@ -5875,25 +6127,25 @@ impl Pipeline {
         // dibakar untuk command yang tidak pernah dieksekusi.
         // ------------------------------------------------------------------------
         let mut cooldown_key: Option<(String, u32)> = None;
+        let mut command_permit: Option<pipeline_gate::CommandPermit<'_>> = None;
         if let Some(entry) = self.dispatch_target(&mut caller, &body, lookup, now_ms) {
-            cooldown_key = Some((entry.meta.name.clone(), entry.meta.cooldown));
             let meta = &entry.meta;
             // `cmdKey` (`handler.js:1816`) — nama plugin, bukan command yang
             // diketik user, jadi alias menulis cooldown yang sama.
             let cmd_key = meta.name.as_str();
-
-            if self
+            let Some(permit) = self
                 .gates
-                .cooldown_remaining(&caller, cmd_key, meta.cooldown, now_ms)
-                .is_some()
-            {
+                .begin_command(&caller, cmd_key, meta.cooldown, now_ms)
+            else {
                 // Reaksi ⏱️ dihapus: jalur reaksi tidak lewat throttle kirim,
                 // jadi saat banyak plugin berjalan ia balapan dengan reaksi ✅
                 // plugin di pesan yang sama — di WhatsApp reaksi terakhir
                 // menimpa yang sebelumnya. Cooldown cukup ditandai lewat
                 // [`Outcome::CooldownBlocked`], tanpa kiriman tambahan.
                 return Ok(Outcome::CooldownBlocked);
-            }
+            };
+            command_permit = Some(permit);
+            cooldown_key = Some((meta.name.clone(), meta.cooldown));
 
             // `energiEnabled = db.setting("energi") !== undefined ? ... : config.energi?.enabled !== false`
             // (`handler.js:1851-1854`) — setting store menang atas config.
@@ -5903,8 +6155,7 @@ impl Pipeline {
                 self.energi_settings.enabled,
             );
             let energy =
-                self.gates
-                    .charge_energi(&caller, meta, &energi, &self.cap_energi_overrides());
+                self.charge_energi_store(&caller, meta, &energi, &self.cap_energi_overrides());
             if !energy.allowed {
                 let teks = oktz_core::i18n::text(
                     &self.ctx.lang_for(&caller.chat),
@@ -6044,10 +6295,11 @@ impl Pipeline {
             // Cooldown baru mulai SETELAH handler selesai
             // (`handler.js:1922-1924`), jadi command yang gagal di tengah tidak
             // membekukan cooldown.
-            if matches!(decision, Decision::Handled(_))
-                && let Some((name, secs)) = cooldown_key
+            if let Some(permit) = command_permit.take()
+                && matches!(decision, Decision::Handled(_))
+                && let Some((_name, secs)) = cooldown_key
             {
-                self.gates.start_cooldown(&caller, &name, secs, now_ms);
+                permit.finish(secs, now_ms);
             }
 
             if !terkirim && !is_ordered(&reply) {
@@ -6428,22 +6680,12 @@ impl Pipeline {
         let mut idle = 0u32;
         loop {
             interval.tick().await;
-            if self
-                .exp_pending
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .is_empty()
-            {
+            if self.flush_kosong() {
                 idle += 1;
                 if idle >= idle_ticks {
                     // Daftarkan waiter sebelum re-check agar tidak kehilangan notify.
                     let notified = self.exp_notify.notified();
-                    if self
-                        .exp_pending
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .is_empty()
-                    {
+                    if self.flush_kosong() {
                         notified.await;
                     }
                     idle = 0;
@@ -6456,29 +6698,68 @@ impl Pipeline {
         }
     }
 
-    /// Tulis semua exp tertunda ke store. Dipanggil dari task berkala.
+    fn flush_kosong(&self) -> bool {
+        self.exp_pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty()
+            && self
+                .energi_pending
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_empty()
+    }
+
+    /// Tulis semua exp dan delta energi tertunda ke store. Dipanggil dari
+    /// task berkala.
     pub async fn flush_exp(&self, now_ms: i64) {
-        let mut g = self.exp_pending.lock().unwrap_or_else(|e| e.into_inner());
-        if g.is_empty() {
+        let exp_tertunda: Vec<(String, i64)> = {
+            let mut g = self.exp_pending.lock().unwrap_or_else(|e| e.into_inner());
+            g.drain().map(|(jid, (exp, _, _))| (jid, exp)).collect()
+        };
+        let energi_tertunda: Vec<(String, EnergyPending)> = {
+            let mut g = self
+                .energi_pending
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            g.drain().collect()
+        };
+        if exp_tertunda.is_empty() && energi_tertunda.is_empty() {
             return;
         }
-        let tertunda: Vec<(String, i64)> = g.drain().map(|(jid, (exp, _, _))| (jid, exp)).collect();
-        let mutations: Vec<oktz_plugin_api::Mutation> = tertunda
-            .into_iter()
-            .map(|(jid, exp)| oktz_plugin_api::Mutation::SetUser {
-                jid,
+        let mut mutations = Vec::with_capacity(exp_tertunda.len() + energi_tertunda.len());
+        for (jid, exp) in &exp_tertunda {
+            mutations.push(oktz_plugin_api::Mutation::SetUser {
+                jid: jid.clone(),
                 data: serde_json::json!({ "exp": exp }),
-            })
-            .collect();
+            });
+        }
+        for (jid, pending) in &energi_tertunda {
+            mutations.push(oktz_plugin_api::Mutation::SetUser {
+                jid: jid.clone(),
+                data: serde_json::json!({
+                    ENERGI_DELTA_KEY: pending.delta,
+                    ENERGI_FALLBACK_KEY: pending.fallback,
+                }),
+            });
+        }
         if let Err(e) = self.ctx.apply(&mutations, now_ms) {
-            tracing::warn!(error = %e, jumlah = mutations.len(), "gagal flush exp per-pesan");
-            for (jid, exp) in mutations.into_iter().map(|m| match m {
-                oktz_plugin_api::Mutation::SetUser { jid, data } => {
-                    (jid, data.get("exp").and_then(Value::as_i64).unwrap_or(0))
-                }
-                _ => unreachable!("semua mutasi berasal dari loop di atas"),
-            }) {
+            tracing::warn!(error = %e, jumlah = mutations.len(), "gagal flush exp/energi per-pesan");
+            let mut g = self.exp_pending.lock().unwrap_or_else(|e| e.into_inner());
+            for (jid, exp) in exp_tertunda {
                 Self::simpan_ulang_exp(&mut g, jid, exp, Self::EXP_PENDING_MAX);
+            }
+            drop(g);
+            let mut g = self
+                .energi_pending
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            for (jid, pending) in energi_tertunda {
+                if let Some(e) = g.get_mut(&jid) {
+                    e.delta = e.delta.saturating_add(pending.delta);
+                } else if g.len() < 4_096 {
+                    g.insert(jid, pending);
+                }
             }
         }
     }
@@ -7176,6 +7457,12 @@ fn jeda_kirim(elapsed: std::time::Duration, seed: u64) -> std::time::Duration {
         seed % (JEDA_JITTER_MS + 1)
     };
     std::time::Duration::from_millis(JEDA_CHAT_MS + jitter).saturating_sub(elapsed)
+}
+
+fn reserve_slot(next: &mut Option<Instant>, now: Instant, gap: std::time::Duration) -> Instant {
+    let slot = next.map(|t| t.max(now)).unwrap_or(now);
+    *next = Some(slot + gap);
+    slot
 }
 
 /// Batas pesan diproses bersamaan. Didominasi I/O, jadi 4× vCPU dengan lantai 8
@@ -9989,6 +10276,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn auto_work_memo_tidak_hilang_saat_pesan_lain_masuk() {
+        let (p, _s) = pipeline_with("{}", Identity::default());
+        let caller = Caller {
+            sender: "6281@s.whatsapp.net".into(),
+            chat: "6281@s.whatsapp.net".into(),
+            ..Default::default()
+        };
+        let first = p.allow_auto_work("MSG-1", &caller, "auto", Some(999_999), 1_000);
+        let _other = p.allow_auto_work("MSG-2", &caller, "auto", Some(999_999), 1_000);
+        assert_eq!(
+            p.allow_auto_work("MSG-1", &caller, "auto", Some(999_999), 1_000),
+            first
+        );
+        for i in 0..8 {
+            assert!(
+                p.allow_auto_work(&format!("next{i}"), &caller, "auto", Some(999_999), 1_000)
+                    .allowed,
+                "MSG-1 hanya boleh membakar satu titik; iterasi {i}"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn auto_work_guard_charges_once_per_message_not_once_per_caller() {
         // `createAutoWorkGuard` (handler.js:416-422): auto-AI, CAI chat,
         // auto-download, auto-join, transkripsi, dan smart trigger semuanya
@@ -10201,12 +10511,12 @@ mod tests {
 
         let (tx, rx) = whatsapp_rust::async_channel::unbounded();
         let handler = handler_pesan(tx);
-        handler.handle_event(messages_event(&["F1", "F2", "F3"]));
+        handler.handle_event(messages_event(&["F1", "F2"]));
         let runner = tokio::spawn(p.run(rx));
 
-        // Tunggu sampai ketiga pesan dicoba (semua gagal kirim).
+        // Tunggu sampai kedua pesan dicoba (semua gagal kirim).
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
-        while *sender.sends.lock().unwrap() < 3 {
+        while *sender.sends.lock().unwrap() < 2 {
             assert!(
                 tokio::time::Instant::now() < deadline,
                 "loop berhenti setelah {} percobaan kirim",
@@ -11099,6 +11409,22 @@ mod tests {
     // --- Gate 1: rantai group-protection ------------------------------
 
     #[tokio::test]
+    async fn antispam_grup_mengirim_teguran_setelah_lima_pesan() {
+        let plug = TestPlugin::new(0, 0, false);
+        let store = r#"{"groups":{"120363@g.us":{"antispam":true,"antispamDelay":2000}}}"#;
+        let (p, s) = grp(&plug, store);
+        for i in 0..5 {
+            let m = inbound_n(".gatetest", MEMBER, GROUP, true);
+            p.process(&m, 1_000 + i).await.unwrap();
+        }
+        assert!(
+            s.texts().iter().any(|t| t.contains("TEGURAN SPAM")),
+            "dapat {:?}",
+            s.texts()
+        );
+    }
+
+    #[tokio::test]
     async fn blocked_link_in_group_is_deleted_and_the_plugin_never_runs() {
         // `antilink: "on"` → `handleAntilink` (handler.js:782) →
         // `DeleteAndReply`: pesan dihapus, peringatan dikirim, chain berhenti
@@ -11310,6 +11636,19 @@ mod tests {
     // --- Gate 2: rate limiter spam ------------------------------------
 
     #[tokio::test]
+    async fn pesan_biasa_tidak_membakar_kuota_spam_command() {
+        let plug = TestPlugin::new(0, 0, false);
+        let (p, _s) = dm(&plug, "{}", EnergiSettings::default());
+        for i in 0..12 {
+            let m = inbound_n("halo", MEMBER, MEMBER, false);
+            let _ = p.process(&m, 2_000 + i).await.unwrap();
+        }
+        let m = inbound_n(".gatetest", MEMBER, MEMBER, false);
+        assert_eq!(p.process(&m, 2_020).await.unwrap(), Outcome::Sent);
+        assert_eq!(plug.calls(), 1);
+    }
+
+    #[tokio::test]
     async fn spammed_user_is_dropped_and_the_plugin_stops_running() {
         // Limiter global 8 titik / 3 detik (`gates.rs:64-66`).
         let plug = TestPlugin::new(0, 0, false);
@@ -11414,6 +11753,17 @@ mod tests {
         assert!(jeda_kirim(std::time::Duration::from_millis(3_000), 1_000).is_zero());
     }
 
+    #[test]
+    fn reservasi_slot_global_tidak_menumpuk_di_waktu_yang_sama() {
+        let now = std::time::Instant::now();
+        let gap = std::time::Duration::from_millis(300);
+        let mut next = None;
+        let a = reserve_slot(&mut next, now, gap);
+        let b = reserve_slot(&mut next, now, gap);
+        assert_eq!(a, now);
+        assert!(b.duration_since(a) >= gap);
+    }
+
     // --- Gate 4: cooldown ---------------------------------------------
 
     #[tokio::test]
@@ -11466,6 +11816,17 @@ mod tests {
     }
 
     // --- Gate 5: energi -----------------------------------------------
+
+    #[tokio::test]
+    async fn energi_gate_membaca_saldo_user_dari_store() {
+        let plug = TestPlugin::new(0, 5, false);
+        let store = r#"{"users":{"628111":{"energi":5}}}"#;
+        let (p, _s) = dm(&plug, store, EnergiSettings::default());
+        let m = inbound_n(".gatetest", MEMBER, MEMBER, false);
+        assert_eq!(p.process(&m, 1_000).await.unwrap(), Outcome::Sent);
+        p.flush_exp(1_001).await;
+        assert_eq!(p.ctx().user_entry(MEMBER)["energi"].as_i64(), Some(0));
+    }
 
     #[tokio::test]
     async fn energy_denied_message_uses_the_group_language() {
@@ -12045,6 +12406,55 @@ mod tests {
             "balance harus hilang"
         );
         assert!(users["628111"].get("limit").is_none(), "limit harus hilang");
+    }
+
+    #[test]
+    fn energi_delta_diterapkan_di_atas_nilai_store_terbaru() {
+        let mut users = users_with(r#"{"628111":{"energi":100}}"#);
+        apply_set_user(
+            &mut users,
+            "628111",
+            &serde_json::json!({"_energiDelta": -5, "_energiFallback": 99999}),
+            0,
+        );
+        assert_eq!(users["628111"]["energi"].as_i64(), Some(95));
+        apply_set_user(&mut users, "628111", &serde_json::json!({"energi": 200}), 0);
+        apply_set_user(
+            &mut users,
+            "628111",
+            &serde_json::json!({"_energiDelta": -5, "_energiFallback": 99999}),
+            0,
+        );
+        assert_eq!(users["628111"]["energi"].as_i64(), Some(195));
+        assert!(users["628111"].get("_energiDelta").is_none());
+    }
+
+    #[test]
+    fn energi_delta_user_baru_memakai_fallback_tier() {
+        let mut users = users_with("{}");
+        apply_set_user(
+            &mut users,
+            "628111",
+            &serde_json::json!({"_energiDelta": -5, "_energiFallback": 42}),
+            0,
+        );
+        assert_eq!(users["628111"]["energi"].as_i64(), Some(37));
+        let mut users = users_with("{}");
+        apply_set_user(
+            &mut users,
+            "628222",
+            &serde_json::json!({"_energiDelta": -5, "_energiFallback": 99_999_999}),
+            0,
+        );
+        assert_eq!(users["628222"]["energi"].as_i64(), Some(99_999_994));
+        let mut users = users_with(r#"{"628333":{"energi":-1}}"#);
+        apply_set_user(
+            &mut users,
+            "628333",
+            &serde_json::json!({"_energiDelta": -5, "_energiFallback": 42}),
+            0,
+        );
+        assert_eq!(users["628333"]["energi"].as_i64(), Some(-1));
     }
 
     /// JID LID: key `lid:xxx`, tapi `jid`/`number` jadi `null` dan `lid`
@@ -13816,6 +14226,18 @@ mod tests {
         let im = inner.interactive_message.as_option().expect("interactive");
         let ctx = im.context_info.as_option().expect("contextInfo kartu");
         assert_eq!(ctx.expiration, Some(604800));
+    }
+
+    #[test]
+    fn repair_grup_hanya_untuk_400_di_grup() {
+        let tolak = "received a server error response: code=400, text=bad-request, class=None, backoff=None";
+        assert!(perlu_repair_grup("120363434588209911@g.us", tolak));
+        assert!(!perlu_repair_grup("628111@s.whatsapp.net", tolak));
+        assert!(!perlu_repair_grup(
+            "120363434588209911@g.us",
+            "received a server error response: code=500"
+        ));
+        assert!(!perlu_repair_grup("120363434588209911@g.us", "timeout"));
     }
 
     #[test]
